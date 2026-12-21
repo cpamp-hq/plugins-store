@@ -1,0 +1,185 @@
+name: Validate Registry
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Check generated registry.json consistency
+        run: go run ./scripts/generate.go --check
+
+      - name: Run registry & adapted schema tests
+        run: go test -v ./...
+
+      - name: Pull request governance & release checks
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.request
+
+          base_sha = os.environ["BASE_SHA"]
+          head_sha = os.environ["HEAD_SHA"]
+          assoc = os.environ.get("PR_AUTHOR_ASSOCIATION", "")
+          gh_token = os.environ.get("GH_TOKEN", "")
+
+          def git_show(ref, path):
+              proc = subprocess.run(
+                  ["git", "show", f"{ref}:{path}"],
+                  capture_output=True,
+                  text=True,
+              )
+              if proc.returncode != 0:
+                  return None
+              return proc.stdout
+
+          def load_plugins(text):
+              if not text:
+                  return {}
+              doc = json.loads(text)
+              return {p["id"]: p for p in doc.get("plugins", [])}
+
+          def norm_repo(url):
+              return (url or "").strip().lower().rstrip("/")
+
+          errors = []
+          warnings = []
+
+          # 1. Guard official.json against external PR modifications.
+          changed_files = subprocess.check_output(
+              ["git", "diff", "--name-only", base_sha, head_sha],
+              text=True,
+          ).splitlines()
+          trusted_assocs = {"OWNER", "MEMBER", "COLLABORATOR"}
+          if "official.json" in changed_files and assoc not in trusted_assocs:
+              errors.append(
+                  f"official.json may only be modified by cpamp-hq maintainers (author_association={assoc}). "
+                  "Community submissions belong in community.json or adapted.json."
+              )
+
+          # 2. Prevent silent repository hijacking on existing plugin entries.
+          for filename in ("official.json", "community.json", "adapted.json"):
+              old_map = load_plugins(git_show(base_sha, filename))
+              new_map = load_plugins(git_show(head_sha, filename))
+              for pid, old_entry in old_map.items():
+                  if pid in new_map:
+                      old_repo = norm_repo(old_entry.get("repository"))
+                      new_repo = norm_repo(new_map[pid].get("repository"))
+                      if old_repo and new_repo != old_repo and assoc not in trusted_assocs:
+                          errors.append(
+                              f"{filename}: existing plugin '{pid}' changed repository from "
+                              f"'{old_repo}' to '{new_repo}'. Repository changes require explicit maintainer review."
+                          )
+
+          # 3. Check upstream official CLIProxyAPI-Plugins-Store collisions for newly added community.json entries.
+          old_community = load_plugins(git_show(base_sha, "community.json"))
+          new_community = load_plugins(git_show(head_sha, "community.json"))
+          added_community = {pid: p for pid, p in new_community.items() if pid not in old_community}
+
+          upstream_ids = set()
+          if added_community:
+              try:
+                  req = urllib.request.Request(
+                      "https://raw.githubusercontent.com/router-for-me/CLIProxyAPI-Plugins-Store/main/registry.json",
+                      headers={"User-Agent": "cpamp-plugins-store-ci"},
+                  )
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      upstream_doc = json.loads(resp.read().decode("utf-8"))
+                      upstream_ids = {p["id"] for p in upstream_doc.get("plugins", []) if p.get("id")}
+              except Exception as exc:
+                  warnings.append(f"Could not fetch upstream CLIProxyAPI-Plugins-Store registry for collision check: {exc}")
+
+              for pid in sorted(added_community):
+                  if pid in upstream_ids:
+                      warnings.append(
+                          f"community.json: plugin id '{pid}' already exists in router-for-me/CLIProxyAPI-Plugins-Store. "
+                          "To avoid duplicate cards and install-source lock conflicts in CPA, prefer registering it "
+                          "in adapted.json only instead of duplicating it in community.json."
+                      )
+
+          # 4. Verify latest GitHub Release assets for newly added or repo-changed github-release entries.
+          to_check_release = {}
+          for filename in ("official.json", "community.json"):
+              old_map = load_plugins(git_show(base_sha, filename))
+              new_map = load_plugins(git_show(head_sha, filename))
+              for pid, entry in new_map.items():
+                  install_type = (entry.get("install") or {}).get("type", "github-release") or "github-release"
+                  if install_type != "github-release":
+                      continue
+                  if pid not in old_map or norm_repo(old_map[pid].get("repository")) != norm_repo(entry.get("repository")):
+                      to_check_release[pid] = entry["repository"]
+
+          for pid, repo_url in sorted(to_check_release.items()):
+              m = re.match(r"^https://github\.com/([^/]+)/([^/]+)$", repo_url.strip())
+              if not m:
+                  continue
+              owner, repo = m.group(1), m.group(2)
+              api_url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "cpamp-plugins-store-ci",
+              }
+              if gh_token:
+                  headers["Authorization"] = f"Bearer {gh_token}"
+              try:
+                  req = urllib.request.Request(api_url, headers=headers)
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      rel = json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as exc:
+                  errors.append(f"Release check failed for '{pid}' ({owner}/{repo}): HTTP {exc.code} fetching latest release")
+                  continue
+              except Exception as exc:
+                  warnings.append(f"Release check skipped for '{pid}' ({owner}/{repo}): {exc}")
+                  continue
+
+              tag = rel.get("tag_name", "")
+              if not re.match(r"^v[0-9][0-9A-Za-z.+-]*$", tag):
+                  errors.append(f"Latest release tag for '{pid}' ({owner}/{repo}) is '{tag}', expected 'v<version>'")
+                  continue
+              ver = tag[1:]
+              assets = {a.get("name", "") for a in rel.get("assets", [])}
+              if "checksums.txt" not in assets:
+                  errors.append(f"Latest release {tag} for '{pid}' ({owner}/{repo}) is missing checksums.txt")
+              zip_pat = re.compile(rf"^{re.escape(pid)}_{re.escape(ver)}_[a-z0-9]+_[a-z0-9]+\.zip$")
+              if not any(zip_pat.match(name) for name in assets):
+                  errors.append(
+                      f"Latest release {tag} for '{pid}' ({owner}/{repo}) has no matching "
+                      f"'{pid}_{ver}_<goos>_<goarch>.zip' asset"
+                  )
+
+          for w in warnings:
+              print(f"::warning::{w}")
+          for e in errors:
+              print(f"::error::{e}")
+          if errors:
+              sys.exit(1)
+          print("PR governance & release checks passed.")
+          PY
