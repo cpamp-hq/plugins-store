@@ -26,8 +26,7 @@
       },
       "install": {
         "type": "github-release"
-      },
-      "auth_required": true
+      }
     }
   ]
 }
