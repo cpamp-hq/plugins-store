@@ -181,6 +181,9 @@ func validatePlugin(plugin registryPlugin, requireOfficialOrg bool) error {
 			return fmt.Errorf("invalid locale key %q", locale)
 		}
 	}
+	if plugin.AuthRequired {
+		return fmt.Errorf("auth_required must be false for public CPAMP Plugins Store entries (auth_required indicates download source credentials, not runtime plugin OAuth)")
+	}
 
 	switch installType {
 	case installTypeGitHubRelease:
@@ -565,6 +568,25 @@ func TestValidateRegistryEdgeCases(t *testing.T) {
 		}`)
 		if _, err := validateRegistry(raw, false); err == nil {
 			t.Fatalf("expected error for direct install under schema_version 1")
+		}
+	})
+
+	t.Run("rejects auth_required true in public store", func(t *testing.T) {
+		raw := []byte(`{
+			"schema_version": 2,
+			"plugins": [{
+				"id": "demo-auth",
+				"name": "Demo Auth",
+				"description": "Public plugin mistakenly setting auth_required.",
+				"author": "author",
+				"version": "1.0.0",
+				"repository": "https://github.com/author/demo-auth",
+				"install": {"type": "github-release"},
+				"auth_required": true
+			}]
+		}`)
+		if _, err := validateRegistry(raw, false); err == nil {
+			t.Fatalf("expected error when auth_required is true")
 		}
 	})
 }
