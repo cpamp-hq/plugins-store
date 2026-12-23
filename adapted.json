@@ -13,10 +13,10 @@
         "oauth-grid",
         "dark-logo"
       ],
-      "verified_version": "0.1.0",
+      "verified_version": "0.1.1",
       "min_cpamp_version": "2.0.0-rc.1",
       "min_cpa_version": "8.1.29",
-      "verified_at": "2026-12-21",
+      "verified_at": "2026-12-23",
       "notes": "Dual-region WorkBuddy CN & Global plugin with Tier 2 Manifest v1, CPAMP host bridge (including target:config PATCH), native UI kit account drawer, and Chinese config descriptions."
     }
   ]
