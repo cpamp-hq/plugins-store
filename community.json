@@ -6,7 +6,7 @@
       "name": "WorkBuddy",
       "description": "Dual-region (CN & Global) WorkBuddy OAuth, OpenAI-compatible inference, native credits quota, background maintenance scheduler, and CPAMP v2 native account drawer.",
       "author": "raven-van",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "repository": "https://github.com/raven-van/cpamp-workbuddy",
       "logo": "https://raw.githubusercontent.com/raven-van/cpamp-workbuddy/main/internal/management/logo.svg",
       "homepage": "https://github.com/raven-van/cpamp-workbuddy",
